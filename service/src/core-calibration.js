@@ -439,9 +439,14 @@ export function createCoreCalibration({
     const approval = approvals.get(entry.id);
     let claimed = null;
     let claimedApproval = null;
+    let alreadyClosed = false;
+    let removed = false;
     await writer.transact(async (commit) => {
+      // 并发关闭（如校准轮与主人直改 _core 的确认同时拿到同一提案快照）：先到者已删并提交，
+      // 后到者视为已完成——绝不能把旧快照写回，否则会复活一份没有 native proof 的提案。
+      if (!existsSync(abs)) { alreadyClosed = true; return; }
       try {
-        if (!existsSync(abs) || readFileSync(abs, 'utf8') !== raw) {
+        if (readFileSync(abs, 'utf8') !== raw) {
           throw new Error(`core 提案 ${entry.id} 在关闭期间已变化，放弃旧快照`);
         }
         if (proof) {
@@ -458,10 +463,11 @@ export function createCoreCalibration({
           claimedApproval = approval;
         }
         rmSync(abs);
+        removed = true;
         await commit({ paths: [rel], message: `core: 关闭过期提案 ${entry.id}` });
       } catch (e) {
         let recoveryError = null;
-        try { if (!existsSync(abs)) writeFileSync(abs, raw); }
+        try { if (removed && !existsSync(abs)) writeFileSync(abs, raw); }
         catch (fileError) { recoveryError = fileError; }
         try {
           if (claimed) {
@@ -473,6 +479,7 @@ export function createCoreCalibration({
         throw recoveryError ? new Error(`${e.message}；core 提案关闭回滚失败：${recoveryError.message}`) : e;
       }
     });
+    if (alreadyClosed) return { closed: false, already_closed: true, id: entry.id, reason };
     const state = readState(statePath);
     writeState(statePath, {
       ...state,
@@ -608,6 +615,12 @@ export function createCoreCalibration({
         pages.map((p) => `FILE ${p.rel}\n<<<DATA\n${p.body}\nDATA`).join('\n\n'),
       ].join('\n\n');
       const result = await provider.judge({ system: SYSTEM_PROMPT, user: materials, escalate: true, mode: 'core-calibration' });
+      // 模型判断期间 _core 被改了（主人经可信直写直改）：本轮结果基于旧版本，作废且不碰 state——
+      // 主人修改时已写好新基线，这里覆盖它会让下一轮再提一份去「改回」主人的修改。
+      if (currentCore(instanceDir).hash !== coreBefore.hash) {
+        audit({ tool: 'core_calibration', event: 'core_changed_during_run' });
+        return { skipped: true, reason: 'core-changed-during-run' };
+      }
       const judgment = validateCoreJudgment(result?.json);
       if (!judgment.material) {
         recordConsidered(readState(statePath), {
@@ -698,10 +711,18 @@ export function createCoreCalibration({
     const pending = inbox.listEntries().entries.filter((e) =>
       e.kind === 'core' && e.client === 'core-calibrator' && (e.status === 'held' || e.status === 'pending'));
     const closed = [];
+    const errors = [];
     for (const hit of pending) {
-      const raw = readFileSync(path.join(instanceDir, hit.path), 'utf8');
-      await closeProposal({ ...hit, raw }, '主人已直接修改核心摘要', { refresh: false });
-      closed.push(hit.id);
+      try {
+        const abs = path.join(instanceDir, hit.path);
+        if (!existsSync(abs)) continue; // 已被并发关闭
+        const raw = readFileSync(abs, 'utf8');
+        const r = await closeProposal({ ...hit, raw }, '主人已直接修改核心摘要', { refresh: false });
+        if (r.closed) closed.push(hit.id);
+      } catch (e) {
+        // 单份关不掉不阻断基线同步；该提案 base_core_hash 已过期，下轮 maybeRun 也会把它当 stale 关闭。
+        errors.push(`${hit.id}: ${String(e.message).slice(0, 120)}`);
+      }
     }
     let sources = null;
     try { sources = collectCoreSources(instanceDir); } catch { /* 来源超限时只记 core 基线，下轮照常报错 */ }
@@ -719,8 +740,8 @@ export function createCoreCalibration({
       last_source_change_at: null,
       refresh_pending: false,
     });
-    audit({ tool: 'core_calibration', event: 'direct_edit_acknowledged', closed: closed.length });
-    return { closed_proposals: closed };
+    audit({ tool: 'core_calibration', event: 'direct_edit_acknowledged', closed: closed.length, errors: errors.length });
+    return { closed_proposals: closed, ...(errors.length ? { close_errors: errors } : {}) };
   }
 
   return {

@@ -446,3 +446,56 @@ test('主人经直写改了 _core：作废待裁提案、以新版本为基线�
   assert.equal(s.provider.calls.length, 2);
   assert.match(s.provider.calls[1].user, /主人偏好被称作 Alex。/, '下一轮以主人修改后的 core 为 CURRENT_CORE');
 });
+
+test('模型判断期间主人直改 _core：本轮作废、不生成提案、不覆盖主人基线', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: [], communication: ['主人偏好简洁回答。'], collaboration_safety: [], environment: [] },
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const original = s.provider.judge;
+  s.provider.judge = async (req) => { await gate; return original(req); };
+
+  const running = s.coreCalibration.maybeRun();
+  await new Promise((resolve) => setImmediate(resolve));
+  const coreAbs = path.join(s.work, CORE_REL);
+  writeFileSync(coreAbs, readFileSync(coreAbs, 'utf8').replace('- 主人称呼 Alex。', '- 主人偏好被称作 Alex。'));
+  git(s.work, 'add', CORE_REL);
+  git(s.work, 'commit', '-m', 'direct: patch core');
+  git(s.work, 'push');
+  await s.coreCalibration.acknowledgeDirectEdit();
+  release();
+
+  const result = await running;
+  assert.equal(result.reason, 'core-changed-during-run');
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 0);
+  assert.equal(s.coreCalibration.readState().last_considered_core_hash, currentCore(s.work).hash);
+  assert.equal((await s.coreCalibration.maybeRun()).reason, 'unchanged');
+});
+
+test('校准轮与直改确认并发关闭同一过期提案：不复活、不报错', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: [], communication: ['主人偏好简洁回答。'], collaboration_safety: [], environment: [] },
+  });
+  const first = await s.coreCalibration.maybeRun();
+  assert.equal(first.skipped, false);
+  const proposalRel = s.inbox.listEntries().entries.find((e) => e.id === first.id).path;
+
+  const coreAbs = path.join(s.work, CORE_REL);
+  writeFileSync(coreAbs, readFileSync(coreAbs, 'utf8').replace('- 主人称呼 Alex。', '- 主人偏好被称作 Alex。'));
+  git(s.work, 'add', CORE_REL);
+  git(s.work, 'commit', '-m', 'direct: patch core');
+  git(s.work, 'push');
+
+  const [run, ack] = await Promise.all([
+    s.coreCalibration.maybeRun().catch((e) => ({ error: e.message })),
+    s.coreCalibration.acknowledgeDirectEdit().catch((e) => ({ error: e.message })),
+  ]);
+  assert.equal(run.error, undefined, run.error);
+  assert.equal(ack.error, undefined, ack.error);
+  assert.equal(ack.close_errors, undefined);
+  assert.equal(existsSync(path.join(s.work, proposalRel)), false, '被关闭的提案不能被旧快照写回');
+  assert.equal(git(s.work, 'status', '--porcelain').trim(), '');
+});

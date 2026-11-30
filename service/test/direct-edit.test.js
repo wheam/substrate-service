@@ -287,3 +287,19 @@ test('save_batch 支持 patch：与新建同批原子提交，任一页失败整
   assert.equal(git(work, 'status', '--porcelain').trim(), '');
   await client.close();
 });
+
+test('patch 不能把新旧片段拼成凭据（拼接后整窗扫描）；把凭据本身 patch 掉不受影响', async () => {
+  const client = await mcpClient('direct-token');
+  await save(client, { content: '说明：ghX_abcdefghij1234567890abcd 是占位符。', path: 'knowledge/splice.md', mode: 'create' });
+  const headBefore = git(origin, 'rev-parse', 'main').trim();
+  const spliced = await save(client, { path: 'knowledge/splice.md', mode: 'patch', old_text: 'ghX_', content: 'ghp_' });
+  assert.equal(spliced.isError, true);
+  assert.match(spliced.content[0].text, /DIRECT_CREDENTIAL/);
+  assert.equal(git(origin, 'rev-parse', 'main').trim(), headBefore);
+  assert.equal(git(work, 'status', '--porcelain').trim(), '');
+  const cleaned = await save(client, {
+    path: 'knowledge/splice.md', mode: 'patch', old_text: 'ghX_abcdefghij1234567890abcd ', content: '',
+  });
+  assert.notEqual(cleaned.isError, true, cleaned.content?.[0]?.text);
+  await client.close();
+});

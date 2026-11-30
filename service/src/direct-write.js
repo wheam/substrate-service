@@ -124,6 +124,12 @@ function applyDirectEdit({ target, mode, oldText, body }) {
       throw directError('DIRECT_PATCH_AMBIGUOUS', `old_text 在 ${target.rel} 正文中出现多次；请带上更多上下文使其唯一`);
     }
     nextBody = oldBody.slice(0, at) + body + oldBody.slice(at + needle.length);
+    // 新旧片段拼接后才成形的凭据（如把 ghX_… 改成 ghp_…）也要拦：扫描修改点前后窗口。
+    // 窗口内原本就有凭据时同样拒绝（fail closed）；把凭据本身 patch 掉不受影响。
+    const windowStart = Math.max(0, at - 512);
+    if (containsCredential(nextBody.slice(windowStart, at + body.length + 512))) {
+      throw directError('DIRECT_CREDENTIAL', `拒收：修改后 ${target.rel} 含疑似密钥/凭据（红线：密钥原文绝不进库）。请脱敏后重试。`);
+    }
   } else {
     if (FRONTMATTER_RE.test(body)) {
       throw directError('DIRECT_REPLACE_FRONTMATTER', 'replace 只传正文，不含 frontmatter（frontmatter 由服务保留）');
