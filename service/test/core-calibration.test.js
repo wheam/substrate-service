@@ -339,7 +339,7 @@ test('批准后来源已变化时旧提案被 supersede，旧 core 不落盘并�
   assert.equal(fresh.length, 1);
   assert.notEqual(fresh[0].id, first.id);
   assert.equal(fresh[0].status, 'held');
-  assert.equal(s.provider.calls.length, 2, 'stale refresh 应绕过 quiet/cooldown 立即按最新来源再判断');
+  assert.equal(s.provider.calls.length, 2, 'stale refresh 应绕过 cooldown 按最新来源再判断（quietMs=0 时立即）');
 });
 
 test('v1 state 聚合 hash 未变化时原地迁移逐页 hash，不制造升级假提案', async () => {
@@ -382,4 +382,67 @@ test('模型输出虽每条合法但总正文超过 3000 字符，硬拒且不�
   await assert.rejects(() => coreCalibration.maybeRun(), /超过硬上限/);
   assert.equal(readFileSync(path.join(work, CORE_REL), 'utf8'), before);
   assert.equal(inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 0);
+});
+
+test('stale 重提也等来源安静：连续几次保存只出一份新提案，不连发卡片', async () => {
+  let clock = Date.parse('2026-11-30T22:00:00.000Z');
+  const s = setup({
+    material: true,
+    sections: { identity: [], communication: ['主人偏好简洁回答。'], collaboration_safety: [], environment: [] },
+  }, { now: () => clock, quietMs: 30 * 60_000, maxDirtyMs: 24 * 60 * 60_000 });
+  assert.equal((await s.coreCalibration.maybeRun()).reason, 'quiet-window');
+  clock += 30 * 60_000;
+  const first = await s.coreCalibration.maybeRun();
+  assert.equal(first.skipped, false);
+  const page = path.join(s.work, 'memory', 'about-owner', 'communication-preferences.md');
+
+  writeFileSync(page, readFileSync(page, 'utf8') + '\n- 第一次补充。\n');
+  const afterFirstChange = await s.coreCalibration.maybeRun();
+  assert.equal(afterFirstChange.reason, 'quiet-window', '作废旧提案后先等来源安静');
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 0);
+
+  clock += 10 * 60_000;
+  writeFileSync(page, readFileSync(page, 'utf8') + '\n- 第二次补充。\n');
+  assert.equal((await s.coreCalibration.maybeRun()).reason, 'quiet-window');
+
+  clock += 30 * 60_000;
+  const fresh = await s.coreCalibration.maybeRun();
+  assert.equal(fresh.skipped, false);
+  assert.equal(s.provider.calls.length, 2, '两次连续保存只触发一次重新蒸馏');
+  assert.equal(s.notifier.messages.filter((m) => m.includes('核心摘要有一份待裁更新')).length, 2);
+});
+
+test('主人经直写改了 _core：作废待裁提案、以新版本为基线不立即重提；来源再变才重新判断', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: [], communication: ['主人偏好简洁回答。'], collaboration_safety: [], environment: [] },
+  });
+  const first = await s.coreCalibration.maybeRun();
+  assert.equal(first.skipped, false);
+  assert.equal(s.provider.calls.length, 1);
+
+  const coreAbs = path.join(s.work, CORE_REL);
+  writeFileSync(coreAbs, readFileSync(coreAbs, 'utf8').replace('- 主人称呼 Alex。', '- 主人偏好被称作 Alex。'));
+  git(s.work, 'add', CORE_REL);
+  git(s.work, 'commit', '-m', 'direct: patch core');
+  git(s.work, 'push');
+
+  const ack = await s.coreCalibration.acknowledgeDirectEdit();
+  assert.deepEqual(ack.closed_proposals, [first.id]);
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 0);
+  const state = s.coreCalibration.readState();
+  assert.equal(state.refresh_pending, false);
+  assert.equal(state.last_considered_core_hash, currentCore(s.work).hash);
+
+  const idle = await s.coreCalibration.maybeRun();
+  assert.equal(idle.reason, 'unchanged', '主人的修改就是新基线，不立刻再蒸馏覆盖它');
+  assert.equal(s.provider.calls.length, 1);
+  assert.match(readFileSync(coreAbs, 'utf8'), /主人偏好被称作 Alex。/);
+
+  const page = path.join(s.work, 'memory', 'about-owner', 'communication-preferences.md');
+  writeFileSync(page, readFileSync(page, 'utf8') + '\n- 新的长期偏好。\n');
+  const next = await s.coreCalibration.maybeRun();
+  assert.equal(next.skipped, false);
+  assert.equal(s.provider.calls.length, 2);
+  assert.match(s.provider.calls[1].user, /主人偏好被称作 Alex。/, '下一轮以主人修改后的 core 为 CURRENT_CORE');
 });

@@ -30,7 +30,7 @@ import { normalizeInclude } from './tier.js';
 import { createNativeRegistry } from './native-registry.js';
 import { createNudgeState, nudgeCredentialKey } from './nudge-state.js';
 import { inspectSkillDirectory, requestSkillPromotion, SKILL_NAME_RE } from './skill-promotion.js';
-import { directPageWrite, directPagesWrite, MAX_BATCH_PAGES } from './direct-write.js';
+import { DIRECT_MODES, directPageWrite, directPagesWrite, MAX_BATCH_PAGES } from './direct-write.js';
 
 // 本批保留现有 name/version；title 是供宿主选择展示的名称——
 // 让工具面板上出现「个人知识库」这四个字，而不是只有一个 substrate-kb 代号。
@@ -307,6 +307,8 @@ export function createApp({ instanceDir, tokens, audit = createAudit(), eventSto
     const primary = identity.channel === 'primary' && identity.trust === 'high';
     // enrollment 工具（仅主频道注册）需要账本 + notify + 按本请求推导的 publicUrl（拼可粘贴 prompt 里的 <publicUrl>/enroll）。
     const server = buildMcpServer({ instanceDir, writer, doctorGate, tools, inbox, recall, indexStore, identity, directWrite: directWriteFor(identity), audit, nudge: primary ? nudgeFor : null,
+      // 校准器在 createApp 之后才建好（需要 provider），按调用时的 app.locals 延迟解析。
+      onCoreEdited: () => app.locals.acknowledgeCoreEdit?.() ?? null,
       nativeReg,
       enrollment, notify: fireNotify, tokens, enrollPublicUrl: publicUrlFor(req), enrollCodeTtlMs });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -441,7 +443,7 @@ export function createApp({ instanceDir, tokens, audit = createAudit(), eventSto
   return app;
 }
 
-function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, recall, indexStore = null, identity, directWrite = false, audit, nudge = null,
+function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, recall, indexStore = null, identity, directWrite = false, audit, nudge = null, onCoreEdited = null,
   nativeReg = new Map(), enrollment = null, notify = null, tokens = {}, enrollPublicUrl = null, enrollCodeTtlMs = 900_000 }) {
   const server = new McpServer(SERVER_INFO, { instructions: instructionsFor(identity, { directWrite }) });
   const { client, trust } = identity;
@@ -458,7 +460,7 @@ function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, 
     try {
       const result = await fn({ ...args, trust }, args);
       const extra = auditFields ? auditFields(result, args) : null;
-      const directAttempt = name === 'save_batch' || (name === 'save' && (args?.path || args?.mode || args?.expected_content_id));
+      const directAttempt = name === 'save_batch' || (name === 'save' && (args?.path || args?.mode || args?.expected_content_id || args?.old_text !== undefined));
       const cap = directAttempt
         ? { event: 'direct_write', path: result?.path ?? args?.path ?? result?.pages?.map((p) => p.path).join(','), mode: result?.mode ?? args?.mode ?? 'batch', source: client }
         : (captureKind ? { event: 'capture_attempt', id: result?.id, kind: captureKind, source: client } : null);
@@ -469,7 +471,7 @@ function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, 
       if (n) audit({ client, trust, event: 'nudge', held_count: n.count });
       return { content: [{ type: 'text', text: render(result) + (n?.text ?? '') }] };
     } catch (e) {
-      const directAttempt = name === 'save_batch' || (name === 'save' && (args?.path || args?.mode || args?.expected_content_id));
+      const directAttempt = name === 'save_batch' || (name === 'save' && (args?.path || args?.mode || args?.expected_content_id || args?.old_text !== undefined));
       const cap = directAttempt
         ? { event: 'direct_write', path: args?.path ?? (Array.isArray(args?.pages) ? args.pages.map((p) => p?.path).join(',').slice(0, 2000) : undefined), mode: args?.mode ?? (name === 'save_batch' ? 'batch' : undefined), source: client }
         : (captureKind ? { event: 'capture_attempt', kind: captureKind, source: client } : null);
@@ -591,28 +593,38 @@ function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, 
 
   // ==== 写工具（高信任客户端）：默认 inbox；显式授权者可对明确普通页走可信直写 ====
   if (trust === 'high') {
+    const coreNote = (r) => {
+      const c = r?.core_calibration;
+      if (!c) return '';
+      if (c.error) return `；核心摘要校准器未能同步基线：${c.error}`;
+      return c.closed_proposals?.length ? `；已作废 ${c.closed_proposals.length} 份过期的核心摘要提案` : '';
+    };
     const receiptText = (r) => r.route === 'direct'
-      ? `✅ 已可信直写 → ${r.path}（${r.mode}，doctor 已通过并已提交${r.sync_pending ? '；远端同步待后台重试' : ''}）`
+      ? (r.changed === false && ['patch', 'replace'].includes(r.mode)
+        ? `ℹ️ 未作修改 → ${r.path}（内容与现状一致）`
+        : `✅ 已可信直写 → ${r.path}（${r.mode}，doctor 已通过并已提交${r.sync_pending ? '；远端同步待后台重试' : ''}${coreNote(r)}）`)
       : `✅ 已受理 → ${r.path}（状态 pending，keeper 审核后归档并通知主人）`;
 
     server.registerTool('save', {
       title: directWrite ? '存入知识库（可信直写或收件箱）' : '存入知识库（经收件箱）',
-      description: `${directWrite ? '本客户端已启用轻治理可信直写：对普通 Markdown 内容页，能明确安全目标时同时传 path + mode=create|append，可跳过 Keeper，经确定性校验、doctor 与 Git 直接落库；不能明确目标时省略它们，仍进 inbox。可信直写不支持覆盖、删除、Skill、治理/结构页或 typed zone。' : '本客户端未启用可信直写；内容进入 inbox，由 Keeper 归档。'} 主人明确说「记一下/存一下/收藏这段」时直接用；对话形成重要决定及理由但主人没明确要求保存时，先主动提议，主人同意后再用。普通 inbox 更新现有页仍可在 hint 写 path 或 content_id。Skill staging 支持完整目录：先保存 skills/_incoming/<name>/SKILL.md，之后可继续保存同目录 resources；普通 save 永远不能直接新建正式 skills/<name>/。`,
+      description: `${directWrite ? '本客户端已启用轻治理可信直写：对普通 Markdown 内容页，能明确安全目标时同时传 path + mode，可跳过 Keeper，经确定性校验、doctor 与 Git 直接落库、当场返回结果。mode=create 新建；append 追加；patch 把正文里恰好出现一次的 old_text 换成 content（content 可为空＝删掉这段），用于改一句话、删过时信息；replace 用 content 整页替换正文（frontmatter 由服务保留，目标有 content_id 时须传 expected_content_id）。核心摘要 memory/about-owner/_core.md 只接受 patch/replace，且仅在主人明确要求改它时使用。不能明确目标时省略 path/mode，仍进 inbox。可信直写不支持删除、Skill、治理/其它结构页或 typed zone。' : '本客户端未启用可信直写；内容进入 inbox，由 Keeper 归档。'} 主人明确说「记一下/存一下/收藏这段」时直接用；对话形成重要决定及理由但主人没明确要求保存时，先主动提议，主人同意后再用。普通 inbox 更新现有页仍可在 hint 写 path 或 content_id。Skill staging 支持完整目录：先保存 skills/_incoming/<name>/SKILL.md，之后可继续保存同目录 resources；普通 save 永远不能直接新建正式 skills/<name>/。`,
       inputSchema: {
-        content: z.string().describe('要保存的内容原文'),
+        content: z.string().describe('要保存的内容原文；mode=patch 时是替换后的新文本（可为空）；mode=replace 时是整页新正文'),
         hint: z.string().optional().describe('去向提示（可选），如：决定/事实/餐厅/想试；现有页可写 path: <相对路径> 或 content_id: <8位id>'),
         path: z.string().optional().describe('可信直写的明确目标页，如 knowledge/decision-log.md；须与 mode 同传。省略则按原流程进 inbox'),
-        mode: z.enum(['create', 'append']).optional().describe('可信直写动作：create 仅目标不存在时新建；append 仅目标存在时追加。须与 path 同传'),
-        expected_content_id: z.string().regex(/^[0-9a-f]{8}$/).optional().describe('append 可选的对象身份校验；若目标页有 content_id，建议从 read_page 取回后传入'),
+        mode: z.enum(DIRECT_MODES).optional().describe('可信直写动作：create 仅目标不存在时新建；append 追加；patch 原位替换 old_text；replace 整页替换正文。须与 path 同传'),
+        old_text: z.string().optional().describe('mode=patch 必填：要被替换的原文，须在目标页正文中恰好出现一次（先 read_page 复制原文）'),
+        expected_content_id: z.string().regex(/^[0-9a-f]{8}$/).optional().describe('对象身份校验；replace 时目标有 content_id 则必填，append/patch 建议传入'),
       },
-    }, wrap('save', async ({ content, hint, path: directPath, mode, expected_content_id }) => {
-      const requestedDirect = directPath !== undefined || mode !== undefined || expected_content_id !== undefined;
+    }, wrap('save', async ({ content, hint, path: directPath, mode, old_text, expected_content_id }) => {
+      const requestedDirect = directPath !== undefined || mode !== undefined || expected_content_id !== undefined
+        || old_text !== undefined;
       if (requestedDirect) {
         if (!directWrite) throw new Error('[DIRECT_NOT_ENABLED] 本客户端未启用可信直写；请省略 path/mode 走 inbox，或由 owner 在服务配置中授权');
         if (!directPath || !mode) throw new Error('[DIRECT_ARGUMENTS_INCOMPLETE] 可信直写须同时提供 path 与 mode');
         return directPageWrite({
-          instanceDir, writer, indexStore, client, page: directPath, content, mode,
-          expectedContentId: expected_content_id, doctorGate,
+          instanceDir, writer, indexStore, client, page: directPath, content, mode, oldText: old_text,
+          expectedContentId: expected_content_id, doctorGate, onCoreEdited,
         });
       }
       return { ...inbox.addEntry({
@@ -623,18 +635,19 @@ function buildMcpServer({ instanceDir, writer, doctorGate = null, tools, inbox, 
     if (directWrite) {
       server.registerTool('save_batch', {
         title: '可信直写一组页面（原子）',
-        description: `本客户端已启用可信直写。一组需要一起出现的普通 Markdown 页面（尤其是互相 [[链接]] 的一批新页，如总索引 + 分年页）用它一次提交：全部校验、整批写入、doctor 只跑一次、一次 Git 提交，任一页失败则整批不写。逐页 save 时前面的页会链到还不存在的后面的页，单页过不了 doctor。每页规则同 save 的可信直写（path + mode=create|append，不能覆盖、删除或碰 Skill/治理/结构页/typed zone）。一次最多 ${MAX_BATCH_PAGES} 页。`,
+        description: `本客户端已启用可信直写。一组需要一起出现的普通 Markdown 页面（尤其是互相 [[链接]] 的一批新页，如总索引 + 分年页）用它一次提交：全部校验、整批写入、doctor 只跑一次、一次 Git 提交，任一页失败则整批不写。逐页 save 时前面的页会链到还不存在的后面的页，单页过不了 doctor。每页规则同 save 的可信直写（path + mode=create|append|patch|replace；不能删除或碰 Skill/治理/其它结构页/typed zone）。一次最多 ${MAX_BATCH_PAGES} 页。`,
         inputSchema: {
           pages: z.array(z.object({
             path: z.string().describe('目标页，如 knowledge/flight-history-2025.md'),
-            content: z.string().describe('页面内容原文'),
-            mode: z.enum(['create', 'append']).describe('create 仅目标不存在时新建；append 仅目标存在时追加'),
-            expected_content_id: z.string().regex(/^[0-9a-f]{8}$/).optional().describe('append 可选的对象身份校验'),
+            content: z.string().describe('页面内容原文；patch 时是替换后的新文本；replace 时是整页新正文'),
+            mode: z.enum(DIRECT_MODES).describe('create 新建；append 追加；patch 原位替换 old_text；replace 整页替换正文'),
+            old_text: z.string().optional().describe('mode=patch 必填：正文中恰好出现一次的原文'),
+            expected_content_id: z.string().regex(/^[0-9a-f]{8}$/).optional().describe('对象身份校验；replace 且目标有 content_id 时必填'),
           })).min(1).max(MAX_BATCH_PAGES).describe('按写入顺序排列；同批先 create 再 append 同一页也可以'),
         },
       }, wrap('save_batch', async ({ pages }) => directPagesWrite({
-        instanceDir, writer, indexStore, client, pages, doctorGate,
-      }), (r) => `✅ 已可信直写 ${r.pages.length} 页（doctor 已通过，一次提交${r.sync_pending ? '；远端同步待后台重试' : ''}）：\n${r.pages.map((p) => `- ${p.path}（${p.mode}）`).join('\n')}`,
+        instanceDir, writer, indexStore, client, pages, doctorGate, onCoreEdited,
+      }), (r) => `✅ 已可信直写 ${r.pages.length} 页（doctor 已通过，一次提交${r.sync_pending ? '；远端同步待后台重试' : ''}${coreNote(r)}）：\n${r.pages.map((p) => `- ${p.path}（${p.mode}${p.changed === false ? '，未变化' : ''}）`).join('\n')}`,
       (r) => ({ write_route: 'direct', write_target: r?.pages?.map((p) => p.path).join(',') }), 'save'));
     }
 
@@ -997,7 +1010,7 @@ function rulingAuditFields(r) {
 }
 
 // 内容类参数永不进审计正文：只记长度/字段名。其余参数仍保留供调试，最终还会经过 audit.js 的凭据兜底脱敏。
-const PRIVATE_AUDIT_ARGS = new Set(['content', 'item', 'fact', 'ruling', 'note', 'hint', 'text', 'url', 'row']);
+const PRIVATE_AUDIT_ARGS = new Set(['content', 'old_text', 'item', 'fact', 'ruling', 'note', 'hint', 'text', 'url', 'row']);
 
 function auditArgs(args) {
   const out = {};
@@ -1041,6 +1054,7 @@ if (isMain) {
     KEEPER_INTERVAL_MS = 60_000,
     KEEPER_MIN_CONFIDENCE = 0.75,
     KEEPER_NOTIFY_LEVEL = 'all',
+    KEEPER_MODEL_FILING = '1',         // 0=keeper 不再用模型判断 inbox 去向（只跑确定性任务）；recall 与核心摘要校准照常用模型
     NUDGE_TTL_MS = 259_200_000, // 同一批待裁件默认 72 小时最多主动浮出一次（状态跨部署持久化）
     NIGHTLY_INTERVAL_MS = 604_800_000, // 夜班默认 7 天一轮；0=禁用
     NIGHTLY_AUTO_DEMOTE = '0',         // 1=薄页/近似重复自动降为 candidate；默认只在 digest 里提示
@@ -1131,8 +1145,12 @@ if (isMain) {
     maxDirtyMs: Number(CORE_CALIBRATION_MAX_DIRTY_MS),
     cooldownMs: Number(CORE_CALIBRATION_COOLDOWN_MS),
   }) : null;
+  // 主人经可信直写改了 _core：让校准器作废旧提案并以新版本为基线（direct-write 在写事务之外调用）。
+  app.locals.acknowledgeCoreEdit = coreCalibration ? () => coreCalibration.acknowledgeDirectEdit() : null;
+  const modelFiling = !['0', 'false', 'no', 'off'].includes(String(KEEPER_MODEL_FILING).trim().toLowerCase());
   const keeper = createKeeper({
-    instanceDir, writer: app.locals.writer, provider, notifier, audit, indexStore, nightly, coreCalibration,
+    instanceDir, writer: app.locals.writer, provider: modelFiling ? provider : null,
+    notifier, audit, indexStore, nightly, coreCalibration,
     approvals: app.locals.approvals, // F1：与 createApp 内 inbox 共享同一个批准登记表
     nativeReg: app.locals.nativeReg, // SEC-2/SEC-5：与 createApp 内 inbox 共享同一个亲生件登记表
     doctorGate: app.locals.doctorGate, // 与可信直写共用 doctor 基线缓存
@@ -1140,13 +1158,13 @@ if (isMain) {
     minConfidence: Number(KEEPER_MIN_CONFIDENCE),
     notifyLevel: KEEPER_NOTIFY_LEVEL,
   });
-  state.keeper = { enabled: true, model: provider ? DEEPSEEK_MODEL : null, lastRun: null, lastResult: null };
+  state.keeper = { enabled: true, model: provider && modelFiling ? DEEPSEEK_MODEL : null, lastRun: null, lastResult: null };
   const tick = () => keeper.processPending()
     .then((r) => { state.keeper.lastRun = new Date().toISOString(); if (!r.skipped) state.keeper.lastResult = r; })
     .catch((e) => console.error(`keeper 循环异常：${e.message}`));
   setTimeout(tick, 5_000); // 启动后先扫一轮
   setInterval(tick, Number(KEEPER_INTERVAL_MS)).unref?.();
-  console.log(provider
+  console.log(provider && modelFiling
     ? `keeper enabled（${DEEPSEEK_MODEL} → ${DEEPSEEK_ESCALATION_MODEL}，每 ${KEEPER_INTERVAL_MS}ms；夜班每 ${NIGHTLY_INTERVAL_MS}ms，0=禁用）`
     : `keeper enabled（无模型：只执行确定性任务，需要模型判断的收件留在 inbox；每 ${KEEPER_INTERVAL_MS}ms）`);
 

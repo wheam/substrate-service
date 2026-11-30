@@ -426,7 +426,9 @@ export function createCoreCalibration({
 }) {
   const isoNow = () => new Date(now()).toISOString();
 
-  async function closeProposal(entry, reason = '提案已过期') {
+  // refresh=true：关掉过期提案后尽快按新来源重提（仍受安静窗口约束，避免来源连续变化时连发提案）；
+  // 主人直接改核心摘要时传 false——主人的修改就是新基线，不需要立刻再蒸馏一份。
+  async function closeProposal(entry, reason = '提案已过期', { refresh = true } = {}) {
     const rel = entry.path ?? entry.rel;
     if (!writer || !ID_FORMAT.test(entry.id) || !/^inbox\/_[-a-zA-Z0-9.]+\.md$/.test(rel ?? '')) {
       throw new Error(`core 提案 ${entry.id ?? '未知'} 路径或 id 不合法，拒绝行政关闭`);
@@ -475,7 +477,7 @@ export function createCoreCalibration({
     writeState(statePath, {
       ...state,
       version: 2,
-      refresh_pending: true,
+      refresh_pending: refresh ? true : (state.refresh_pending ?? false),
       last_superseded_proposal_id: entry.id,
       last_superseded_at: isoNow(),
       last_proposal_id: state.last_proposal_id === entry.id ? null : state.last_proposal_id,
@@ -587,7 +589,8 @@ export function createCoreCalibration({
     }
     const dirtySince = Date.parse(state.dirty_since ?? 0);
     const sourceChangedAt = Date.parse(state.last_source_change_at ?? 0);
-    if (!force && !refresh && Number.isFinite(sourceChangedAt)
+    // 重提（refresh）也要等来源安静下来：否则连续几次保存会各自作废上一份、连发多张待裁卡片。
+    if (!force && Number.isFinite(sourceChangedAt)
         && nowMs - sourceChangedAt < quietMs
         && (!Number.isFinite(dirtySince) || nowMs - dirtySince < maxDirtyMs)) {
       return { skipped: true, reason: 'quiet-window', retryAt: new Date(sourceChangedAt + quietMs).toISOString() };
@@ -687,8 +690,42 @@ export function createCoreCalibration({
     }
   }
 
+  // 主人经可信直写 patch/replace 了 _core：作废所有待裁的校准提案（它们的 base_core_hash 已过期），
+  // 并把「当前核心摘要 + 当前来源」记为已考虑的基线，避免下一轮立刻再蒸馏一份去覆盖主人的修改。
+  // 来源页之后再变化时校准器照常工作（会读全部来源，被跳过的待定变化届时一并重新判断）。
+  async function acknowledgeDirectEdit() {
+    const coreNow = currentCore(instanceDir);
+    const pending = inbox.listEntries().entries.filter((e) =>
+      e.kind === 'core' && e.client === 'core-calibrator' && (e.status === 'held' || e.status === 'pending'));
+    const closed = [];
+    for (const hit of pending) {
+      const raw = readFileSync(path.join(instanceDir, hit.path), 'utf8');
+      await closeProposal({ ...hit, raw }, '主人已直接修改核心摘要', { refresh: false });
+      closed.push(hit.id);
+    }
+    let sources = null;
+    try { sources = collectCoreSources(instanceDir); } catch { /* 来源超限时只记 core 基线，下轮照常报错 */ }
+    const state = readState(statePath);
+    writeState(statePath, {
+      ...state,
+      version: 2,
+      ...(sources ? { page_hashes: sources.pageHashes, last_considered_source_hash: sources.sourceHash } : {}),
+      last_considered_core_hash: coreNow.hash,
+      last_considered_at: isoNow(),
+      last_direct_edit_at: isoNow(),
+      last_error: null,
+      dirty_since: null,
+      dirty_source_hash: null,
+      last_source_change_at: null,
+      refresh_pending: false,
+    });
+    audit({ tool: 'core_calibration', event: 'direct_edit_acknowledged', closed: closed.length });
+    return { closed_proposals: closed };
+  }
+
   return {
     maybeRun,
+    acknowledgeDirectEdit,
     supersede: closeProposal,
     readState: () => readState(statePath),
     collectSources: () => collectCoreSources(instanceDir),

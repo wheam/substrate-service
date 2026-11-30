@@ -43,8 +43,9 @@ test('instructionsFor：primary+high = 基础 + 自装 + 主频道房规，顺�
 test('instructionsFor：可信直写仅在显式授权参数下附加，且不覆盖主频道规则', () => {
   const direct = instructionsFor({ trust: 'high', channel: 'primary' }, { directWrite: true });
   assert.equal(direct, INSTRUCTIONS + DIRECT_WRITE_RULES + SELF_WIRE + PRIMARY_RULES);
-  assert.match(direct, /path \+ mode=create\|append/);
-  assert.match(direct, /不做整页覆盖/);
+  assert.match(direct, /mode：create 新建；append 追加；patch/);
+  assert.match(direct, /优先用 patch 原位改掉旧句/);
+  assert.match(direct, /_core\.md 只在主人明确要求改它时/);
   assert.doesNotMatch(instructionsFor({ trust: 'high' }), /本连接由 owner 显式授权为 trusted-direct/);
 });
 

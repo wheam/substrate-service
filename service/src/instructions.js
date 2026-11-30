@@ -57,10 +57,13 @@ export const PRIMARY_RULES = `
 // 只对服务端显式授权的 high 客户端追加。它改变的是普通内容写入的交互路径，不放宽高风险 effect。
 export const DIRECT_WRITE_RULES = `
 
-【轻治理可信直写】本连接由 owner 显式授权为 trusted-direct。普通知识/记忆 Markdown 页若能明确一个已注册内容 zone 中的安全目标，优先调用 save 并同时传 path + mode=create|append，结果会在确定性校验、doctor 与 Git 提交成功后直接入库，不再等待 Keeper；只有回执明确写“已可信直写”才可告诉主人已经存好。
+【轻治理可信直写】本连接由 owner 显式授权为 trusted-direct。普通知识/记忆 Markdown 页若能明确一个已注册内容 zone 中的安全目标，优先调用 save 并同时传 path + mode，结果会在确定性校验、doctor 与 Git 提交成功后直接入库、当场返回，不再等待 Keeper；只有回执明确写“已可信直写”才可告诉主人已经存好。直写失败会当场报错：按报错修正后重试，不要转交主人。
+- mode：create 新建；append 追加；patch 把正文中恰好出现一次的 old_text 换成 content（content 为空即删除该段）；replace 用 content 整页替换正文（frontmatter 由服务保留）。
+- 事实变了（状态更新、偏好撤销、过时信息）优先用 patch 原位改掉旧句，不要只追加一条“更正”让新旧并存；大幅重写才用 replace。
+- 核心摘要 memory/about-owner/_core.md 只在主人明确要求改它时用 patch/replace；改完同步修正对应的分类页（memory/about-owner/*.md），否则校准器下次会按分类页改回来。
 - 不确定应该放哪、可能重复/冲突、或需要语义判断时，省略 path/mode，退回 inbox 让 Keeper 处理。
-- 可信直写只做新建或追加，不做整页覆盖；Skill、governance、结构页、todo/collections typed zone、删除和 schema 仍走专用受治理流程。
-- append 前先 search/read_page 核对目标；目标有 content_id 时把它作为 expected_content_id 传回，避免写错对象。
+- Skill、governance、其它结构页、todo/collections typed zone、删除和 schema 仍走专用受治理流程。
+- 写前先 search/read_page 核对目标；patch 的 old_text 从 read_page 原文复制；目标有 content_id 时作为 expected_content_id 传回（replace 必传），避免写错对象。
 - 一组需要一起出现、尤其是互相 [[链接]] 的页面（总索引 + 分页）用 save_batch 一次提交；逐页 save 会因链到尚未存在的页被 doctor 拒绝。`;
 
 // 常驻宿主自装（M4 路 B）：只对高信任下发——/digest 本就 high-gated，低信任照做也只会 403。
