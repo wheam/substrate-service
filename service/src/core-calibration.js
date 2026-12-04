@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { readTier } from './tier.js';
 import { containsCredential } from './secrets.js';
 import { CORE_PROPOSAL_PREVIEW_CHARS, ID_FORMAT, createAdmission, nativeToken, parseEntryBody } from './inbox.js';
+import { describeDoctorFailure } from './doctor-gate.js';
 
 export const CORE_REL = 'memory/about-owner/_core.md';
 export const CORE_MAX_CHARS = 3000;
@@ -354,10 +355,8 @@ function atomicWriteFile(abs, content) {
   }
 }
 
-export function applyCoreCalibration({ instanceDir, entry }) {
-  const draft = extractCoreDraft(entry);
-  const abs = path.join(instanceDir, CORE_REL);
-  const previous = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+// _core 整页文件：固定 frontmatter（保留 created/owner）+ 已校验的模板正文。批准落盘与自动校准共用。
+function renderCoreFile(previous, body) {
   const created = scalarFromFrontmatter(previous, 'created');
   const owner = scalarFromFrontmatter(previous, 'owner');
   const date = today();
@@ -371,7 +370,14 @@ export function applyCoreCalibration({ instanceDir, entry }) {
     '---',
     '',
   ].join('\n');
-  atomicWriteFile(abs, `${fm}${draft.body}\n`);
+  return `${fm}${body}\n`;
+}
+
+export function applyCoreCalibration({ instanceDir, entry }) {
+  const draft = extractCoreDraft(entry);
+  const abs = path.join(instanceDir, CORE_REL);
+  const previous = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+  atomicWriteFile(abs, renderCoreFile(previous, draft.body));
   const rollbackToken = crypto.randomBytes(16).toString('hex');
   pendingCoreRollbacks.set(rollbackToken, { instanceDir, previous });
   return { changedPaths: [CORE_REL], detail: CORE_REL, rollbackCoreToken: rollbackToken };
@@ -422,6 +428,10 @@ export function createCoreCalibration({
   quietMs = 1_800_000,
   maxDirtyMs = 86_400_000,
   cooldownMs = 259_200_000,
+  // >0 时，小范围更新（只改写/新增、不让条目变少，且新增与移除各不超过该条数）直接落盘、不发待裁卡片；
+  // 让核心摘要条目变少（可能误删过敏这类关键事实）或大改仍走主人点选。0=全部走点选（默认）。
+  autoApplyMaxChanges = 0,
+  doctorGate = null,
   now = () => Date.now(),
 }) {
   const isoNow = () => new Date(now()).toISOString();
@@ -641,6 +651,31 @@ export function createCoreCalibration({
       const draftHash = hashBody(body);
       const count = Object.values(sections).reduce((n, items) => n + items.length, 0);
       const diff = coreDiff(coreBefore.body, sections);
+      const autoApply = autoApplyMaxChanges > 0
+        && diff.added_count >= diff.removed_count
+        && Math.max(diff.added_count, diff.removed_count) <= autoApplyMaxChanges;
+      if (autoApply) {
+        const applied = await autoApplyDraft({ body, coreBefore, diff });
+        if (!applied) {
+          audit({ tool: 'core_calibration', event: 'core_changed_during_run' });
+          return { skipped: true, reason: 'core-changed-during-run' };
+        }
+        writeState(statePath, {
+          ...readState(statePath), version: 2, page_hashes: pageHashes,
+          last_considered_source_hash: sourceHash, last_considered_core_hash: currentCore(instanceDir).hash,
+          last_considered_at: isoNow(), last_auto_applied_at: isoNow(), last_error: null,
+          dirty_since: null, dirty_source_hash: null, last_source_change_at: null, refresh_pending: false,
+        });
+        audit({
+          tool: 'core_calibration', event: 'auto_applied',
+          source_pages: pages.length, changed_sources: changedSources.length, bullet_count: count,
+          added_count: diff.added_count, removed_count: diff.removed_count,
+        });
+        return {
+          skipped: false, autoApplied: true, sourcePages: pages.length, changedSources,
+          bulletCount: count, addedCount: diff.added_count, removedCount: diff.removed_count,
+        };
+      }
       const meta = validateProposalMeta({
         version: 2,
         generated_at: attemptedAt,
@@ -742,6 +777,35 @@ export function createCoreCalibration({
     });
     audit({ tool: 'core_calibration', event: 'direct_edit_acknowledged', closed: closed.length, errors: errors.length });
     return { closed_proposals: closed, ...(errors.length ? { close_errors: errors } : {}) };
+  }
+
+  // 自动校准落盘：与批准落盘同一模板与校验（草案已过 validateCoreSections + 注入扫描 + 体积上限），
+  // 单写者事务内复核 base core 未变、跑 doctor，失败恢复原文件。返回 false 表示 core 已被别人改了、本轮放弃。
+  async function autoApplyDraft({ body, coreBefore, diff }) {
+    const abs = path.join(instanceDir, CORE_REL);
+    let applied = false;
+    await writer.transact(async (commit) => {
+      if (currentCore(instanceDir).hash !== coreBefore.hash) return;
+      const previous = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+      const base = doctorGate ? await doctorGate.baseline() : null;
+      atomicWriteFile(abs, renderCoreFile(previous, body));
+      try {
+        if (doctorGate) {
+          const checked = await doctorGate.check(base);
+          if (checked.unavailable || !checked.ok) throw new Error(`自动校准未通过 doctor：${describeDoctorFailure(checked)}`);
+        }
+        await commit({
+          paths: [CORE_REL],
+          message: `core: 自动校准核心摘要（新增 ${diff.added_count}，移除 ${diff.removed_count}）`,
+        });
+        applied = true;
+      } catch (e) {
+        if (previous == null) rmSync(abs, { force: true });
+        else atomicWriteFile(abs, previous);
+        throw e;
+      }
+    });
+    return applied;
   }
 
   return {

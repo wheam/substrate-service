@@ -499,3 +499,88 @@ test('校准轮与直改确认并发关闭同一过期提案：不复活、不�
   assert.equal(existsSync(path.join(s.work, proposalRel)), false, '被关闭的提案不能被旧快照写回');
   assert.equal(git(s.work, 'status', '--porcelain').trim(), '');
 });
+
+test('自动校准：只改写/新增的小更新直接落盘，不发卡、不通知，下一轮不重提', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: ['主人偏好被称作 Alex。'], communication: ['主人偏好简洁回答。'], collaboration_safety: [], environment: [] },
+  }, { autoApplyMaxChanges: 3 });
+  const result = await s.coreCalibration.maybeRun();
+  assert.equal(result.autoApplied, true);
+  assert.equal(result.addedCount, 2);
+  assert.equal(result.removedCount, 1);
+  const core = readFileSync(path.join(s.work, CORE_REL), 'utf8');
+  assert.match(core, /- 主人偏好被称作 Alex。/);
+  assert.match(core, /- 主人偏好简洁回答。/);
+  assert.doesNotMatch(core, /- 主人称呼 Alex。/);
+  assert.match(core, /^owner: Alex$/m);
+  assert.match(core, /^created: 2026-01-01$/m);
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 0);
+  assert.equal(s.notifier.messages.length, 0, '自动校准不打扰主人');
+  assert.match(git(s.work, 'log', '--oneline', '-1'), /core: 自动校准核心摘要（新增 2，移除 1）/);
+  assert.equal(git(s.work, 'status', '--porcelain').trim(), '');
+  assert.equal((await s.coreCalibration.maybeRun()).reason, 'unchanged');
+  assert.equal(s.provider.calls.length, 1);
+});
+
+test('自动校准不会把核心摘要清空：全空草案被拒，原 _core 不动', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: [], communication: [], collaboration_safety: [], environment: [] },
+  }, { autoApplyMaxChanges: 3 });
+  const result = await s.coreCalibration.maybeRun().catch((e) => ({ error: e.message }));
+  assert.notEqual(result.autoApplied, true);
+  assert.match(readFileSync(path.join(s.work, CORE_REL), 'utf8'), /- 主人称呼 Alex。/);
+});
+
+test('自动校准：移除多于新增（条目变少）时仍走待裁', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: ['主人称呼 Alex。'], communication: [], collaboration_safety: [], environment: [] },
+  }, { autoApplyMaxChanges: 3 });
+  const coreAbs = path.join(s.work, CORE_REL);
+  writeFileSync(coreAbs, readFileSync(coreAbs, 'utf8').replace('- 主人称呼 Alex。', '- 主人称呼 Alex。\n- 主人有扁平足。'));
+  git(s.work, 'add', CORE_REL);
+  git(s.work, 'commit', '-m', 'seed two bullets');
+  git(s.work, 'push');
+  const result = await s.coreCalibration.maybeRun();
+  assert.notEqual(result.autoApplied, true);
+  assert.equal(result.skipped, false);
+  assert.equal(result.removedCount, 1);
+  assert.equal(result.addedCount, 0);
+  assert.match(readFileSync(coreAbs, 'utf8'), /- 主人有扁平足。/, '删条目要主人点选，不自动落盘');
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 1);
+  assert.equal(s.notifier.messages.length, 1);
+});
+
+test('自动校准：超过条数上限的大改仍走待裁', async () => {
+  const s = setup({
+    material: true,
+    sections: {
+      identity: ['主人称呼 Alex。'],
+      communication: ['偏好一。', '偏好二。', '偏好三。', '偏好四。'],
+      collaboration_safety: [], environment: [],
+    },
+  }, { autoApplyMaxChanges: 3 });
+  const result = await s.coreCalibration.maybeRun();
+  assert.notEqual(result.autoApplied, true);
+  assert.equal(result.addedCount, 4);
+  assert.equal(s.inbox.listEntries().entries.filter((e) => e.kind === 'core').length, 1);
+});
+
+test('自动校准：doctor 不通过时恢复原 _core、不提交', async () => {
+  const s = setup({
+    material: true,
+    sections: { identity: ['主人偏好被称作 Alex。'], communication: [], collaboration_safety: [], environment: [] },
+  }, {
+    autoApplyMaxChanges: 3,
+    doctorGate: { baseline: async () => null, check: async () => ({ ok: false, newErrors: ['memory/about-owner/_core.md: 故意失败'], blockingExisting: [] }) },
+  });
+  const coreAbs = path.join(s.work, CORE_REL);
+  const before = readFileSync(coreAbs, 'utf8');
+  const head = git(s.work, 'rev-parse', 'HEAD').trim();
+  await assert.rejects(() => s.coreCalibration.maybeRun(), /自动校准未通过 doctor/);
+  assert.equal(readFileSync(coreAbs, 'utf8'), before);
+  assert.equal(git(s.work, 'rev-parse', 'HEAD').trim(), head);
+  assert.equal(git(s.work, 'status', '--porcelain').trim(), '');
+});

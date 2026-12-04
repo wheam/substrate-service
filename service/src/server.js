@@ -1062,6 +1062,7 @@ if (isMain) {
     CORE_CALIBRATION_QUIET_MS = 1_800_000, // 来源停止变化 30 分钟后再合批判断
     CORE_CALIBRATION_MAX_DIRTY_MS = 86_400_000, // 持续变化最多等待 24 小时
     CORE_CALIBRATION_COOLDOWN_MS = 259_200_000, // 上一提案落定后 72 小时内不自动再提
+    CORE_CALIBRATION_AUTO_APPLY_MAX = '0', // >0：只改写/新增且各不超过 N 条的核心摘要更新直接生效、不发卡；0=全部点选
     PUBLIC_URL,                        // M4.8：对外基址（拼 /enroll 里的 curl / mcp add 示例）
     RAILWAY_PUBLIC_DOMAIN,             // Railway 注入的域名（无 scheme）——PUBLIC_URL 缺省时回落它
     ENROLL_CODE_TTL_MS = 900_000,      // M4.8：enrollment 码有效期（默认 15 分钟）
@@ -1144,6 +1145,8 @@ if (isMain) {
     quietMs: Number(CORE_CALIBRATION_QUIET_MS),
     maxDirtyMs: Number(CORE_CALIBRATION_MAX_DIRTY_MS),
     cooldownMs: Number(CORE_CALIBRATION_COOLDOWN_MS),
+    autoApplyMaxChanges: Math.max(0, Math.floor(Number(CORE_CALIBRATION_AUTO_APPLY_MAX) || 0)),
+    doctorGate: app.locals.doctorGate,
   }) : null;
   // 主人经可信直写改了 _core：让校准器作废旧提案并以新版本为基线（direct-write 在写事务之外调用）。
   app.locals.acknowledgeCoreEdit = coreCalibration ? () => coreCalibration.acknowledgeDirectEdit() : null;
